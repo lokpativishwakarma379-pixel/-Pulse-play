@@ -1,0 +1,185 @@
+name: Build PulsePlay Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Detect app directory and prepare web assets
+        id: prep
+        run: |
+          if [ -f "index.html" ]; then
+            SITE_DIR="."
+          elif [ -f "PulsePlay_Music_Player/index.html" ]; then
+            SITE_DIR="PulsePlay_Music_Player"
+          else
+            echo "::error::index.html not found at repo root or in PulsePlay_Music_Player/"
+            exit 1
+          fi
+          echo "site_dir=$SITE_DIR" >> "$GITHUB_OUTPUT"
+
+          rm -rf www
+          mkdir -p www
+          cp "$SITE_DIR/index.html" www/
+          if [ -f "$SITE_DIR/manifest.json" ]; then
+            cp "$SITE_DIR/manifest.json" www/
+          fi
+          if [ -d "$SITE_DIR/assets" ]; then
+            cp -r "$SITE_DIR/assets" www/
+          fi
+
+      - name: Validate inline JS syntax before build
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, subprocess, tempfile, sys
+
+          with open("www/index.html", "r", encoding="utf-8") as f:
+              html = f.read()
+
+          scripts = re.findall(r'<script(?:\s[^>]*)?>(.*?)</script>', html, re.S)
+          inline_js = "\n\n".join(s for s in scripts if s.strip())
+          with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+              tf.write(inline_js)
+              js_file = tf.name
+          try:
+              res = subprocess.run(["node", "--check", js_file], capture_output=True, text=True)
+              if res.returncode != 0:
+                  print(f"::error::JS syntax error:\n{res.stderr}")
+                  sys.exit(1)
+          finally:
+              os.unlink(js_file)
+          print("Inline JS syntax OK")
+          PYEOF
+
+      - name: Initialize Capacitor project
+        run: |
+          if [ ! -f "package.json" ]; then
+            cat > package.json << 'JSON'
+          {
+            "name": "pulseplay-music-player",
+            "version": "1.0.0",
+            "private": true,
+            "description": "PulsePlay Music Player Android APK build wrapper"
+          }
+          JSON
+          fi
+
+          if [ ! -f "capacitor.config.json" ]; then
+            cat > capacitor.config.json << 'JSON'
+          {
+            "appId": "com.pulseplay.musicplayer",
+            "appName": "PulsePlay",
+            "webDir": "www",
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          JSON
+          fi
+
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+      - name: Add Android platform and sync web files
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Apply PulsePlay app icon & audio permissions
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 - << 'PYEOF'
+          import os
+          from PIL import Image, ImageDraw
+
+          logo_path = "www/assets/logo.png"
+          res_dir = "android/app/src/main/res"
+
+          if os.path.isfile(logo_path):
+              src = Image.open(logo_path).convert("RGBA")
+              sizes = {
+                  "mipmap-mdpi": 48,
+                  "mipmap-hdpi": 72,
+                  "mipmap-xhdpi": 96,
+                  "mipmap-xxhdpi": 144,
+                  "mipmap-xxxhdpi": 192,
+              }
+              for folder, px in sizes.items():
+                  out_dir = os.path.join(res_dir, folder)
+                  os.makedirs(out_dir, exist_ok=True)
+                  icon = src.resize((px, px), Image.LANCZOS)
+                  icon.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+                  icon.save(os.path.join(out_dir, "ic_launcher_foreground.png"), "PNG")
+
+                  # Circular mask for round icon
+                  mask = Image.new("L", (px, px), 0)
+                  draw = ImageDraw.Draw(mask)
+                  draw.ellipse((0, 0, px - 1, px - 1), fill=255)
+                  round_icon = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+                  round_icon.paste(icon, (0, 0), mask)
+                  round_icon.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+              print("Launcher icons generated from PulsePlay logo.")
+
+          # Add audio/storage permissions for local music scanning
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          if os.path.isfile(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  xml = f.read()
+              perms = [
+                  '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
+                  '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+                  '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+              ]
+              to_add = [p for p in perms if p.strip() not in xml]
+              if to_add:
+                  xml = xml.replace("</manifest>", "\n".join(to_add) + "\n</manifest>", 1)
+                  with open(manifest_path, "w", encoding="utf-8") as f:
+                      f.write(xml)
+                  print("Added Android audio/storage permissions.")
+          PYEOF
+
+      - name: Build Debug APK with Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK artifact
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk PulsePlay-debug.apk
+          ls -lh PulsePlay-debug.apk
+
+      - name: Upload PulsePlay APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulsePlay-Debug-APK
+          path: PulsePlay-debug.apk
+          retention-days: 30
